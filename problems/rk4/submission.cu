@@ -13,13 +13,13 @@ __constant__ float d_c3 = 8.0f / 315.0f;
 __constant__ float d_c4 = -1.0f / 560.0f;
 
 /**
- * Optimized 3D Laplacian kernel with shared memory tiling and fused computation.
- * 
- * Computes: Laplacian(u) = u_xx + u_yy + u_zz using 9-point stencils
+ * OPTIMIZED: Laplacian kernel with FUSED alpha multiplication
+ * Eliminates separate k.mul_(alpha) call
  */
 __global__ void laplacian_3d_optimized(
     const float* __restrict__ u,
     float* __restrict__ lap,
+    float alpha,        // ← OPTIMIZATION 1: Added alpha parameter
     float inv_hx2,
     float inv_hy2,
     float inv_hz2,
@@ -67,7 +67,7 @@ __global__ void laplacian_3d_optimized(
         s_tile[tz][ty][tx] = value;
     }
     
-    __syncthreads(); // Waiting for shared memory tile to be fully populated
+    __syncthreads();
     
     // === STEP 2: Compute fused 3D Laplacian ===
     if (gx < Nx - RADIUS && gy < Ny - RADIUS && gz < Nz - RADIUS) {
@@ -105,36 +105,49 @@ __global__ void laplacian_3d_optimized(
             d_c4 * (s_tile[tz+4][ty][tx] + s_tile[tz-4][ty][tx])
         ) * inv_hz2;
         
-        // Write combined result
+        // ← OPTIMIZATION 1: Fuse alpha multiplication here
         const int out_idx = gz * Ny * Nx + gy * Nx + gx;
-        lap[out_idx] = u_xx + u_yy + u_zz;
+        lap[out_idx] = alpha * (u_xx + u_yy + u_zz);
     }
 }
 
 /**
- * RK4 integration kernels
+ * OPTIMIZED: axpy kernel with INTEGRATED boundary handling
+ * Eliminates separate copy_boundaries_kernel call
  */
-
-// Compute intermediate field: u_out = u_in + coeff * k
-__global__ void axpy_kernel(
+__global__ void axpy_with_boundaries_kernel(
     const float* __restrict__ u_in,
     const float* __restrict__ k,
     float* __restrict__ u_out,
     float coeff,
     int Nz, int Ny, int Nx
 ) {
-    const int gx = blockIdx.x * blockDim.x + threadIdx.x + RADIUS;
-    const int gy = blockIdx.y * blockDim.y + threadIdx.y + RADIUS;
-    const int gz = blockIdx.z * blockDim.z + threadIdx.z + RADIUS;
+    // ← OPTIMIZATION 2: Launch over ENTIRE domain, not just interior
+    const int gx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int gy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int gz = blockIdx.z * blockDim.z + threadIdx.z;
     
-    if (gx < Nx - RADIUS && gy < Ny - RADIUS && gz < Nz - RADIUS) {
-        const int idx = gz * Ny * Nx + gy * Nx + gx;
+    if (gx >= Nx || gy >= Ny || gz >= Nz) return;
+    
+    const int idx = gz * Ny * Nx + gy * Nx + gx;
+    
+    // ← OPTIMIZATION 2: Branch on interior vs boundary
+    if (gx >= RADIUS && gx < Nx - RADIUS &&
+        gy >= RADIUS && gy < Ny - RADIUS &&
+        gz >= RADIUS && gz < Nz - RADIUS) {
+        // Interior: axpy update
         u_out[idx] = u_in[idx] + coeff * k[idx];
+    } else {
+        // Boundary: just copy from u_in
+        u_out[idx] = u_in[idx];
     }
 }
 
-// RK4 final combination: u_out = u_in + (dt/6) * (k1 + 2*k2 + 2*k3 + k4)
-__global__ void rk4_combine_kernel(
+/**
+ * OPTIMIZED: RK4 combine kernel with INTEGRATED boundary handling
+ * Eliminates separate copy_boundaries_kernel call before final combination
+ */
+__global__ void rk4_combine_with_boundaries_kernel(
     const float* __restrict__ u_in,
     const float* __restrict__ k1,
     const float* __restrict__ k2,
@@ -144,36 +157,24 @@ __global__ void rk4_combine_kernel(
     float dt,
     int Nz, int Ny, int Nx
 ) {
-    const int gx = blockIdx.x * blockDim.x + threadIdx.x + RADIUS;
-    const int gy = blockIdx.y * blockDim.y + threadIdx.y + RADIUS;
-    const int gz = blockIdx.z * blockDim.z + threadIdx.z + RADIUS;
-    
-    if (gx < Nx - RADIUS && gy < Ny - RADIUS && gz < Nz - RADIUS) {
-        const int idx = gz * Ny * Nx + gy * Nx + gx;
-        u_out[idx] = u_in[idx] + (dt / 6.0f) * (k1[idx] + 2.0f * k2[idx] + 2.0f * k3[idx] + k4[idx]);
-    }
-}
-
-// Copy boundary values from src to dst
-__global__ void copy_boundaries_kernel(
-    const float* __restrict__ src,
-    float* __restrict__ dst,
-    int Nz, int Ny, int Nx
-) {
+    // ← OPTIMIZATION 2: Launch over ENTIRE domain
     const int gx = blockIdx.x * blockDim.x + threadIdx.x;
     const int gy = blockIdx.y * blockDim.y + threadIdx.y;
     const int gz = blockIdx.z * blockDim.z + threadIdx.z;
     
     if (gx >= Nx || gy >= Ny || gz >= Nz) return;
     
-    // Check if this is a boundary point
-    bool is_boundary = (gx < RADIUS || gx >= Nx - RADIUS ||
-                       gy < RADIUS || gy >= Ny - RADIUS ||
-                       gz < RADIUS || gz >= Nz - RADIUS);
+    const int idx = gz * Ny * Nx + gy * Nx + gx;
     
-    if (is_boundary) {
-        const int idx = gz * Ny * Nx + gy * Nx + gx;
-        dst[idx] = src[idx];
+    // ← OPTIMIZATION 2: Branch on interior vs boundary
+    if (gx >= RADIUS && gx < Nx - RADIUS &&
+        gy >= RADIUS && gy < Ny - RADIUS &&
+        gz >= RADIUS && gz < Nz - RADIUS) {
+        // Interior: RK4 combination
+        u_out[idx] = u_in[idx] + (dt / 6.0f) * (k1[idx] + 2.0f * k2[idx] + 2.0f * k3[idx] + k4[idx]);
+    } else {
+        // Boundary: just copy from u_in
+        u_out[idx] = u_in[idx];
     }
 }
 
@@ -197,24 +198,17 @@ torch::Tensor custom_kernel(
     const int Ny = u0.size(1);
     const int Nx = u0.size(2);
 
-    if (Nx < 9 || Ny < 9 || Nz < 9) {
-        throw std::runtime_error("All dimensions must be >= 9 for radius-4 stencil.");
-    }
-    
-    // Extract scalar values
-    // float alpha = alpha_t.item<float>();
-    // float hx = hx_t.item<float>();
-    // float hy = hy_t.item<float>();
-    // float hz = hz_t.item<float>();
+    TORCH_CHECK(Nx >= 9 && Ny >= 9 && Nz >= 9, 
+                "All dimensions must be >= 9 for radius-4 stencil.");
     
     // Precompute inverse squared spacings
-    float inv_hx2 = 1.0f / (hx * hx);
-    float inv_hy2 = 1.0f / (hy * hy);
-    float inv_hz2 = 1.0f / (hz * hz);
+    const float inv_hx2 = 1.0f / (hx * hx);
+    const float inv_hy2 = 1.0f / (hy * hy);
+    const float inv_hz2 = 1.0f / (hz * hz);
     
     // Compute time step (CFL condition)
-    float S = inv_hx2 + inv_hy2 + inv_hz2;
-    float dt = 0.05f / (alpha * S);
+    const float S = inv_hx2 + inv_hy2 + inv_hz2;
+    const float dt = 0.05f / (alpha * S);
     
     // Allocate working tensors
     auto u_current = u0.clone();
@@ -225,7 +219,7 @@ torch::Tensor custom_kernel(
     auto k4 = torch::empty_like(u0);
     auto u_stage = torch::empty_like(u0);
     
-    // Grid configuration for interior updates
+    // Grid configuration for interior Laplacian computation
     const int interior_x = Nx - 2 * RADIUS;
     const int interior_y = Ny - 2 * RADIUS;
     const int interior_z = Nz - 2 * RADIUS;
@@ -237,7 +231,7 @@ torch::Tensor custom_kernel(
         (interior_z + BLOCK_SIZE - 1) / BLOCK_SIZE
     );
     
-    // Grid for full domain (boundary copying)
+    // ← OPTIMIZATION 2: Grid for full domain (for axpy and rk4_combine)
     dim3 block_full(8, 8, 8);
     dim3 grid_full(
         (Nx + 7) / 8,
@@ -247,99 +241,88 @@ torch::Tensor custom_kernel(
     
     // RK4 time stepping
     for (int step = 0; step < n_steps; step++) {
-        // Stage 1: k1 = alpha * Laplacian(u_current)
+        
+        // ===== STAGE 1 =====
+        // k1 = alpha * Laplacian(u_current)
         laplacian_3d_optimized<<<grid, block>>>(
             u_current.data_ptr<float>(),
-            k1.data_ptr<float>(), // After this kernel executes, `k1` contains the Laplacian data
+            k1.data_ptr<float>(),
+            alpha,  // ← OPTIMIZATION 1: Pass alpha to fuse multiplication
             inv_hx2, inv_hy2, inv_hz2,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 1: REMOVED k1.mul_(alpha);
         
-        // Scale k1 by alpha
-        k1.mul_(alpha);
-        
-        // u_stage = u_current + 0.5 * dt * k1
-        copy_boundaries_kernel<<<grid_full, block_full>>>(
-            u_current.data_ptr<float>(),
-            u_stage.data_ptr<float>(),
-            Nz, Ny, Nx
-        );
-        axpy_kernel<<<grid, block>>>(
+        // u_stage = u_current + 0.5 * dt * k1 (with boundaries)
+        // ← OPTIMIZATION 2: Single kernel handles both interior and boundary
+        axpy_with_boundaries_kernel<<<grid_full, block_full>>>(
             u_current.data_ptr<float>(),
             k1.data_ptr<float>(),
             u_stage.data_ptr<float>(),
             0.5f * dt,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 2: REMOVED copy_boundaries_kernel call
         
-        // Stage 2: k2 = alpha * Laplacian(u_stage)
+        
+        // ===== STAGE 2 =====
+        // k2 = alpha * Laplacian(u_stage)
         laplacian_3d_optimized<<<grid, block>>>(
             u_stage.data_ptr<float>(),
             k2.data_ptr<float>(),
+            alpha,  // ← OPTIMIZATION 1
             inv_hx2, inv_hy2, inv_hz2,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 1: REMOVED k2.mul_(alpha);
         
-        // Scale k2 by alpha
-        k2.mul_(alpha);
-        
-        // u_stage = u_current + 0.5 * dt * k2
-        copy_boundaries_kernel<<<grid_full, block_full>>>(
-            u_current.data_ptr<float>(),
-            u_stage.data_ptr<float>(),
-            Nz, Ny, Nx
-        );
-        axpy_kernel<<<grid, block>>>(
+        // u_stage = u_current + 0.5 * dt * k2 (with boundaries)
+        axpy_with_boundaries_kernel<<<grid_full, block_full>>>(
             u_current.data_ptr<float>(),
             k2.data_ptr<float>(),
             u_stage.data_ptr<float>(),
             0.5f * dt,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 2: REMOVED copy_boundaries_kernel call
         
-        // Stage 3: k3 = alpha * Laplacian(u_stage)
+        
+        // ===== STAGE 3 =====
+        // k3 = alpha * Laplacian(u_stage)
         laplacian_3d_optimized<<<grid, block>>>(
             u_stage.data_ptr<float>(),
             k3.data_ptr<float>(),
+            alpha,  // ← OPTIMIZATION 1
             inv_hx2, inv_hy2, inv_hz2,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 1: REMOVED k3.mul_(alpha);
         
-        // Scale k3 by alpha
-        k3.mul_(alpha);
-        
-        // u_stage = u_current + dt * k3
-        copy_boundaries_kernel<<<grid_full, block_full>>>(
-            u_current.data_ptr<float>(),
-            u_stage.data_ptr<float>(),
-            Nz, Ny, Nx
-        );
-        axpy_kernel<<<grid, block>>>(
+        // u_stage = u_current + dt * k3 (with boundaries)
+        axpy_with_boundaries_kernel<<<grid_full, block_full>>>(
             u_current.data_ptr<float>(),
             k3.data_ptr<float>(),
             u_stage.data_ptr<float>(),
-            dt,
+            dt,  // Note: full dt for stage 3, not 0.5*dt
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 2: REMOVED copy_boundaries_kernel call
         
-        // Stage 4: k4 = alpha * Laplacian(u_stage)
+        // ===== STAGE 4 =====
+        // k4 = alpha * Laplacian(u_stage)
         laplacian_3d_optimized<<<grid, block>>>(
             u_stage.data_ptr<float>(),
             k4.data_ptr<float>(),
+            alpha,  // ← OPTIMIZATION 1
             inv_hx2, inv_hy2, inv_hz2,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 1: REMOVED k4.mul_(alpha);
         
-        // Scale k4 by alpha
-        k4.mul_(alpha);
         
-        // Final RK4 combination: u_next = u_current + (dt/6) * (k1 + 2*k2 + 2*k3 + k4)
-        copy_boundaries_kernel<<<grid_full, block_full>>>(
-            u_current.data_ptr<float>(),
-            u_next.data_ptr<float>(),
-            Nz, Ny, Nx
-        );
-        rk4_combine_kernel<<<grid, block>>>(
+        // ===== FINAL RK4 COMBINATION =====
+        // u_next = u_current + (dt/6) * (k1 + 2*k2 + 2*k3 + k4) (with boundaries)
+        rk4_combine_with_boundaries_kernel<<<grid_full, block_full>>>(
             u_current.data_ptr<float>(),
             k1.data_ptr<float>(),
             k2.data_ptr<float>(),
@@ -349,6 +332,7 @@ torch::Tensor custom_kernel(
             dt,
             Nz, Ny, Nx
         );
+        // ← OPTIMIZATION 2: REMOVED copy_boundaries_kernel call
         
         // Swap buffers for next time step
         std::swap(u_current, u_next);
